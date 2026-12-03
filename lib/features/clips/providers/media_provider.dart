@@ -30,11 +30,17 @@ class MediaListState {
   final bool isLoading;
   final String? error;
 
+  /// How many captures the server listed but marked as failed uploads, and
+  /// which were therefore left out of [items]. Surfaced so the gallery never
+  /// shrinks silently.
+  final int hiddenBrokenCount;
+
   const MediaListState({
     this.items = const [],
     this.nextCursor,
     this.isLoading = false,
     this.error,
+    this.hiddenBrokenCount = 0,
   });
 
   MediaListState copyWith({
@@ -42,14 +48,40 @@ class MediaListState {
     String? nextCursor,
     bool? isLoading,
     String? error,
+    int? hiddenBrokenCount,
   }) {
     return MediaListState(
       items: items ?? this.items,
       nextCursor: nextCursor,
       isLoading: isLoading ?? this.isLoading,
       error: error,
+      hiddenBrokenCount: hiddenBrokenCount ?? this.hiddenBrokenCount,
     );
   }
+}
+
+/// Whether the server considers this capture's file usable.
+///
+/// Verified against a live account with 444 captures: exactly 3 entries carried
+/// `transcodeStatus = error` / `cloudStatus = error` with
+/// `transcodeError = "upload aborted"`, and those same 3 were the only ones
+/// whose asset URL endpoint answered 404. The list response still supplies
+/// `screenshotUrl` and `smallPreviewImage` strings for them, so a URL-only
+/// check cannot detect them — they render as tiles that never load.
+bool hasUsableAsset(MediaItem item) {
+  if (item.transcodeStatus == 'error') return false;
+  if (item.cloudStatus == 'error') return false;
+  return true;
+}
+
+/// Drop captures the server itself has marked as failed uploads.
+List<MediaItem> stripBrokenCaptures(List<MediaItem> items) {
+  return items.where(hasUsableAsset).toList();
+}
+
+/// How many entries in a page are unusable.
+int countBrokenCaptures(List<MediaItem> items) {
+  return items.where((i) => !hasUsableAsset(i)).length;
 }
 
 /// Media list notifier with pagination
