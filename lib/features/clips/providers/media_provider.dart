@@ -42,13 +42,28 @@ class MediaListState {
     String? nextCursor,
     bool? isLoading,
     String? error,
+    bool clearNextCursor = false,
+    bool clearError = false,
   }) {
     return MediaListState(
       items: items ?? this.items,
-      nextCursor: nextCursor,
+      // Preserve the cursor unless it is replaced or explicitly cleared.
+      // The previous version assigned `nextCursor` directly, so every
+      // `copyWith(isLoading: true)` silently dropped it — which is why
+      // pagination could never advance past the first page.
+      nextCursor: clearNextCursor ? null : (nextCursor ?? this.nextCursor),
       isLoading: isLoading ?? this.isLoading,
-      error: error,
+      error: clearError ? null : (error ?? this.error),
     );
+  }
+
+  /// Whether another page is available. PSN signals exhaustion with the
+  /// sentinel `-1` rather than by omitting the cursor.
+  bool get hasMore => nextCursor != null && nextCursor != '-1';
+
+  static String? normalizeCursor(String? cursor) {
+    if (cursor == null || cursor.isEmpty || cursor == '-1') return null;
+    return cursor;
   }
 }
 
@@ -79,7 +94,9 @@ class MediaList extends _$MediaList {
 
       return MediaListState(
         items: result.response.ugcDocument,
-        nextCursor: result.response.nextCursorMark,
+        nextCursor: MediaListState.normalizeCursor(
+          result.response.nextCursorMark,
+        ),
       );
     } catch (e, stack) {
       final logger = ref.read(loggerServiceProvider);
@@ -88,35 +105,60 @@ class MediaList extends _$MediaList {
     }
   }
 
-  /// Load next page
+  /// Load the next page.
+  ///
+  /// Safe to call from a scroll listener: it returns immediately while a
+  /// request is in flight or once the gallery is exhausted.
   Future<void> loadMore() async {
     final currentState = state.value;
-    if (currentState == null ||
-        currentState.isLoading ||
-        currentState.nextCursor == null) {
+    if (currentState == null || currentState.isLoading || !currentState.hasMore) {
       return;
     }
+
+    final cursor = currentState.nextCursor;
 
     state = AsyncValue.data(currentState.copyWith(isLoading: true));
 
     try {
       // Check for valid tokens (and refresh if needed)
       final tokens = await ref.read(authProvider.notifier).getValidTokens();
-      if (tokens == null) return;
+      if (tokens == null) {
+        // Clearing the flag matters: otherwise the spinner never resolves and
+        // no further page can ever be requested.
+        state = AsyncValue.data(
+          currentState.copyWith(isLoading: false, error: 'Not authenticated'),
+        );
+        return;
+      }
 
       final mediaService = ref.read(psnMediaServiceProvider);
       final result = await mediaService.getMediaGallery(
         accessToken: tokens.accessToken,
-        cursor: currentState.nextCursor,
+        cursor: cursor,
       );
 
       // Update cookies (they may refresh)
       ref.read(cloudFrontCookiesProvider.notifier).setCookies(result.cookies);
 
+      // Drop ids we already hold: the API can repeat an entry across a page
+      // boundary when new captures land mid-pagination.
+      final seen = currentState.items.map((e) => e.id).toSet();
+      final merged = [...currentState.items];
+      for (final item in result.response.ugcDocument) {
+        if (seen.add(item.id)) merged.add(item);
+      }
+
+      final next = MediaListState.normalizeCursor(
+        result.response.nextCursorMark,
+      );
+      // A page that yields nothing new with an unchanged cursor would loop
+      // forever; treat that as the end.
+      final stalled = merged.length == currentState.items.length && next == cursor;
+
       state = AsyncValue.data(
         MediaListState(
-          items: [...currentState.items, ...result.response.ugcDocument],
-          nextCursor: result.response.nextCursorMark,
+          items: merged,
+          nextCursor: stalled ? null : next,
         ),
       );
     } catch (e, stack) {
@@ -136,15 +178,46 @@ class MediaList extends _$MediaList {
   }
 
   /// Background refresh - fetches new data without showing loading state
+  /// Pick up newly uploaded captures without disturbing what the user has
+  /// already scrolled through.
+  ///
+  /// The previous implementation replaced the whole state with page 1, so the
+  /// 2-minute auto-refresh threw away every page loaded by scrolling and
+  /// snapped the grid back to ~20 items. Now only the first page is re-fetched
+  /// and genuinely new captures are merged in front of the existing list.
   Future<void> refreshInBackground() async {
     final currentState = state.value;
     if (currentState == null || currentState.isLoading) return;
 
     try {
-      final newState = await _fetchInitialPage();
-      if (newState.error == null) {
-        state = AsyncValue.data(newState);
+      final tokens = await ref.read(authProvider.notifier).getValidTokens();
+      if (tokens == null) return;
+
+      final mediaService = ref.read(psnMediaServiceProvider);
+      final result = await mediaService.getMediaGallery(
+        accessToken: tokens.accessToken,
+      );
+      ref.read(cloudFrontCookiesProvider.notifier).setCookies(result.cookies);
+
+      final fresh = result.response.ugcDocument;
+      if (fresh.isEmpty) return;
+
+      final seen = currentState.items.map((e) => e.id).toSet();
+      final additions = <MediaItem>[];
+      for (final item in fresh) {
+        if (seen.add(item.id)) additions.add(item);
       }
+      // Nothing new: keep the list (and the user's scroll position) intact.
+      if (additions.isEmpty) return;
+
+      // New captures are the newest, so they belong at the top. Keep the
+      // existing cursor, which still points past the pages already loaded.
+      state = AsyncValue.data(
+        MediaListState(
+          items: [...additions, ...currentState.items],
+          nextCursor: currentState.nextCursor,
+        ),
+      );
     } catch (e, stack) {
       final logger = ref.read(loggerServiceProvider);
       logger.logError('Background refresh failed', e, stack);

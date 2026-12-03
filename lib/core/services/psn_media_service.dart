@@ -64,7 +64,12 @@ class PsnMediaService {
         PsnApi.mediaApiBaseUrl,
         queryParameters: {
           'limit': limit,
-          if (cursor != null) 'cursorMark': cursor,
+          'includeTokenizedUrls': 'true',
+          // Verified against a live account: the server ignores `cursorMark`
+          // and keeps returning page 1. The parameter that actually advances
+          // the list is `nextCursorMark` — the same name the response uses.
+          // It returns the next window and ends with the sentinel `-1`.
+          if (cursor != null) 'nextCursorMark': cursor,
         },
         options: Options(headers: {'Authorization': 'Bearer $accessToken'}),
       );

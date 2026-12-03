@@ -13,6 +13,9 @@ import 'detail_screen.dart';
 /// Interval for background auto-refresh
 const _autoRefreshInterval = Duration(minutes: 2);
 
+/// How close to the bottom (in pixels) triggers loading the next page.
+const _loadMoreThreshold = 600.0;
+
 class GalleryScreen extends ConsumerStatefulWidget {
   const GalleryScreen({super.key});
 
@@ -22,17 +25,33 @@ class GalleryScreen extends ConsumerStatefulWidget {
 
 class _GalleryScreenState extends ConsumerState<GalleryScreen> {
   Timer? _autoRefreshTimer;
+  final ScrollController _scrollController = ScrollController();
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _startAutoRefresh();
   }
 
   @override
   void dispose() {
     _autoRefreshTimer?.cancel();
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
     super.dispose();
+  }
+
+  /// Request the next page when the user nears the end of the grid.
+  ///
+  /// Nothing called `loadMore()` before, so pages beyond the first could never
+  /// be reached no matter how far the user scrolled.
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    if (position.pixels >= position.maxScrollExtent - _loadMoreThreshold) {
+      ref.read(mediaListProvider.notifier).loadMore();
+    }
   }
 
   void _startAutoRefresh() {
@@ -227,6 +246,7 @@ class _GalleryScreenState extends ConsumerState<GalleryScreen> {
               await ref.read(mediaListProvider.notifier).refresh();
             },
             child: GridView.builder(
+              controller: _scrollController,
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.all(8),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -235,8 +255,16 @@ class _GalleryScreenState extends ConsumerState<GalleryScreen> {
                 crossAxisSpacing: 8,
                 mainAxisSpacing: 8,
               ),
-              itemCount: state.items.length,
+              // One extra slot renders the loading / end-of-list footer.
+              itemCount: state.items.length + 1,
               itemBuilder: (context, index) {
+                if (index >= state.items.length) {
+                  return _GalleryFooter(
+                    isLoading: state.isLoading,
+                    hasMore: state.hasMore,
+                    itemCount: state.items.length,
+                  );
+                }
                 final item = state.items[index];
                 return MediaGridItem(
                   item: item,
@@ -256,5 +284,44 @@ class _GalleryScreenState extends ConsumerState<GalleryScreen> {
         },
       ),
     );
+  }
+}
+
+
+/// Footer cell: a spinner while a page is loading, otherwise an end marker.
+class _GalleryFooter extends StatelessWidget {
+  final bool isLoading;
+  final bool hasMore;
+  final int itemCount;
+
+  const _GalleryFooter({
+    required this.isLoading,
+    required this.hasMore,
+    required this.itemCount,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (isLoading) {
+      return const Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    }
+    if (!hasMore && itemCount > 0) {
+      return Center(
+        child: Text(
+          '$itemCount items — end of library',
+          style: Theme.of(context).textTheme.labelSmall?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+    // Idle with more available: the scroll listener will request it.
+    return const SizedBox.shrink();
   }
 }
