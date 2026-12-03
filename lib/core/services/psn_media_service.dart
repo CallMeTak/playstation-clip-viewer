@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import '../constants/psn_api.dart';
+import 'psn_net.dart';
 import '../../features/clips/data/media_gallery_response.dart';
 
 /// Exception for PSN media API errors
@@ -51,7 +52,7 @@ class MediaGalleryResult {
 class PsnMediaService {
   final Dio _dio;
 
-  PsnMediaService({Dio? dio}) : _dio = dio ?? Dio();
+  PsnMediaService({Dio? dio}) : _dio = dio ?? PsnNet.createDio();
 
   /// Fetch media gallery page with CloudFront cookies
   Future<MediaGalleryResult> getMediaGallery({

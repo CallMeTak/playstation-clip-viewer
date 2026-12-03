@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'psn_net.dart';
 
 /// Image cache with strict sequential loading using a queue
 class ImageCacheService {
@@ -13,10 +14,17 @@ class ImageCacheService {
   final Map<String, Uint8List> _cache = {};
   final Map<String, Completer<Uint8List?>> _pending = {};
   final Queue<_FetchRequest> _queue = Queue();
-  final Dio _dio = Dio();
+  final Dio _dio = PsnNet.createDio(
+    receiveTimeout: const Duration(seconds: 45),
+  );
 
-  bool _isProcessing = false;
-  static const Duration _delayBetweenRequests = Duration(milliseconds: 150);
+  /// How many thumbnail requests may be in flight at once.
+  static const int _maxConcurrent = 6;
+
+  /// Gap applied *per worker* between its own requests, not globally.
+  static const Duration _delayBetweenRequests = Duration(milliseconds: 30);
+
+  int _activeWorkers = 0;
 
   /// Get image bytes from cache or queue for sequential fetch
   Future<Uint8List?> getImage(String url) async {
@@ -45,70 +53,71 @@ class ImageCacheService {
     return completer.future;
   }
 
+  /// Start workers until the concurrency budget is used up or the queue drains.
+  ///
+  /// The previous implementation was strictly sequential and slept 150 ms
+  /// between every request, so showing 50 thumbnails cost at least 7.5 s of
+  /// pure waiting and only ever had one request in flight.
   void _startProcessing() {
-    if (_isProcessing) return;
-    _isProcessing = true;
-    _processNext();
+    while (_queue.isNotEmpty && _activeWorkers < _maxConcurrent) {
+      _activeWorkers++;
+      unawaited(_worker());
+    }
   }
 
-  Future<void> _processNext() async {
-    if (_queue.isEmpty) {
-      _isProcessing = false;
-      return;
-    }
+  Future<void> _worker() async {
+    try {
+      while (true) {
+        if (_queue.isEmpty) return;
+        final request = _queue.removeFirst();
 
-    final request = _queue.removeFirst();
+        final cached = _cache[request.cacheKey];
+        if (cached != null) {
+          request.completer.complete(cached);
+          _pending.remove(request.cacheKey);
+          continue;
+        }
 
-    // Skip if already cached (loaded by another request)
-    if (_cache.containsKey(request.cacheKey)) {
-      request.completer.complete(_cache[request.cacheKey]);
-      _pending.remove(request.cacheKey);
-      // Process next immediately
-      _processNext();
-      return;
-    }
-
-    int attempts = 0;
-    bool success = false;
-    const maxRetries = 3;
-
-    while (attempts < maxRetries && !success) {
-      attempts++;
-      try {
-        final response = await _dio.get<List<int>>(
-          request.url,
-          options: Options(responseType: ResponseType.bytes),
-        );
-
-        if (response.data != null) {
-          final bytes = Uint8List.fromList(response.data!);
+        final bytes = await _fetchWithRetry(request.url);
+        if (bytes != null) {
           _cache[request.cacheKey] = bytes;
           request.completer.complete(bytes);
-          success = true;
-        }
-      } catch (e) {
-        // Only retry if we haven't hit max attempts
-        if (attempts < maxRetries) {
-          debugPrint(
-            'Image fetch error for ${request.cacheKey} (attempt $attempts): $e. Retrying...',
-          );
-          // Backoff delay: 500ms, 1000ms...
-          await Future.delayed(Duration(milliseconds: 500 * attempts));
         } else {
-          debugPrint('Image fetch failed after $maxRetries attempts: $e');
+          request.completer.complete(null);
+        }
+        _pending.remove(request.cacheKey);
+
+        await Future<void>.delayed(_delayBetweenRequests);
+      }
+    } finally {
+      _activeWorkers--;
+      if (_queue.isNotEmpty) _startProcessing();
+    }
+  }
+
+  Future<Uint8List?> _fetchWithRetry(String url) async {
+    const maxAttempts = 3;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        final response = await _dio.get<List<int>>(
+          url,
+          options: Options(responseType: ResponseType.bytes),
+        );
+        final data = response.data;
+        if (data != null) return Uint8List.fromList(data);
+      } catch (e) {
+        if (attempt < maxAttempts) {
+          debugPrint(
+            'Image fetch failed (attempt $attempt): '
+            '${e.toString().split('\n').first}. Retrying...',
+          );
+          await Future<void>.delayed(Duration(milliseconds: 300 * attempt));
+        } else {
+          debugPrint('Image fetch failed after $maxAttempts attempts: $e');
         }
       }
     }
-
-    if (!success) {
-      request.completer.complete(null);
-    }
-
-    _pending.remove(request.cacheKey);
-
-    // Wait before next request
-    await Future.delayed(_delayBetweenRequests);
-    _processNext();
+    return null;
   }
 
   String _getCacheKey(String url) {
